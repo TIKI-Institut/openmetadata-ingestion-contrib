@@ -1,214 +1,105 @@
-import traceback
-from typing import Iterable, Optional
+"""
+Kafka Connect source with support for Debezium SQL Server topic names.
 
-from ingestion_contrib.ingestion.source.pipeline.kafkaconnect_debezium.models import KafkaConnectDatasetDetailsExt
-from metadata.generated.schema.api.lineage.addLineage import AddLineageRequest
-from metadata.generated.schema.entity.data.container import Container
-from metadata.generated.schema.entity.data.database import Database
-from metadata.generated.schema.entity.data.pipeline import (
-    Pipeline,
-)
+Since OpenMetadata 2.x the upstream connector resolves Debezium CDC lineage itself, but it expects topic names
+of the form ``{topic.prefix}.{schema}.{table}`` (MySQL / Postgres). The Debezium SQL Server connector
+(configured via ``database.names``) adds the database: ``{topic.prefix}.{database}.{schema}.{table}``, which
+upstream fails to match ("No matching CDC topic found"), so no lineage is created.
+
+This source only adds a fallback for that naming scheme; everything else is upstream behaviour.
+"""
+from typing import Optional
+
 from metadata.generated.schema.entity.data.table import Table
 from metadata.generated.schema.entity.data.topic import Topic
-from metadata.generated.schema.entity.services.ingestionPipelines.status import (
-    StackTraceError,
-)
-from metadata.generated.schema.metadataIngestion.workflow import (
-    Source as WorkflowSource,
-)
-from metadata.generated.schema.type.entityLineage import EntitiesEdge, LineageDetails
-from metadata.generated.schema.type.entityLineage import Source as LineageSource
-from metadata.generated.schema.type.entityReference import EntityReference
-from metadata.ingestion.api.models import Either
-from metadata.ingestion.ometa.ometa_api import OpenMetadata, T
-from metadata.ingestion.source.pipeline.kafkaconnect import client
+from metadata.ingestion.source.pipeline.kafkaconnect.client import apply_topic_routing_transforms
 from metadata.ingestion.source.pipeline.kafkaconnect.metadata import KafkaconnectSource
 from metadata.ingestion.source.pipeline.kafkaconnect.models import (
+    ConnectorType,
+    KafkaConnectDatasetDetails,
     KafkaConnectPipelineDetails,
 )
 from metadata.utils import fqn
-from metadata.utils.constants import ENTITY_REFERENCE_TYPE_MAP
 from metadata.utils.logger import ingestion_logger
 
 logger = ingestion_logger()
 
-# Monkey Patch
-# Adds keys for debezium connectors
-client.SUPPORTED_DATASETS['database'].append("database.names")
-
 
 class KafkaConnectDebeziumSource(KafkaconnectSource):
-    def __init__(self, config: WorkflowSource, metadata: OpenMetadata):
-        logger.info("Custom KafkaConnectDebeziumSource was instantiated")
-        super().__init__(config, metadata)
-
-    def yield_pipeline_lineage_details(
-            self, pipeline_details: KafkaConnectPipelineDetails
-    ) -> Iterable[Either[AddLineageRequest]]:
+    def _get_table_entity(
+        self,
+        pipeline_details: KafkaConnectPipelineDetails,
+        dataset_details: KafkaConnectDatasetDetails,
+    ) -> Optional[Table]:
         """
-        Get lineage between pipeline and data sources
+        Upstream falls back to a search across all database services by ``schema.table`` when the table
+        is not found in the configured services. For connectors with ``database.names`` this can return a
+        same-named table of a different database, so only tables of the connector's databases are accepted.
         """
-        try:
-            if not self.service_connection.messagingServiceName:
-                logger.debug("Kafka messagingServiceName not found")
-                return None
+        table = super()._get_table_entity(pipeline_details, dataset_details)
+        databases = self._database_names(pipeline_details)
+        if table is None or not databases:
+            return table
 
-            pipeline_fqn = fqn.build(
-                metadata=self.metadata,
-                entity_type=Pipeline,
-                service_name=self.context.get().pipeline_service,
-                pipeline_name=self.context.get().pipeline,
+        table_database = fqn.split(table.fullyQualifiedName.root)[1]
+        if table_database.lower() not in {database.lower() for database in databases}:
+            logger.warning(
+                f"Ignoring table '{table.fullyQualifiedName.root}' for connector '{pipeline_details.name}': "
+                f"its database is not one of database.names {databases}"
             )
+            return None
+        return table
 
-            pipeline_entity = self.metadata.get_by_name(
-                entity=Pipeline, fqn=pipeline_fqn
-            )
+    def _match_topic_to_dataset(
+        self,
+        dataset_details: KafkaConnectDatasetDetails,
+        topic_entities_map: dict,
+        pipeline_details: KafkaConnectPipelineDetails,
+        database_server_name: Optional[str] = None,
+        **kwargs,
+    ) -> Optional[Topic]:
+        matched_topic = super()._match_topic_to_dataset(
+            dataset_details=dataset_details,
+            topic_entities_map=topic_entities_map,
+            pipeline_details=pipeline_details,
+            database_server_name=database_server_name,
+            **kwargs,
+        )
+        if matched_topic is not None or pipeline_details.conn_type != ConnectorType.SOURCE.value:
+            return matched_topic
 
-            lineage_details = LineageDetails(
-                pipeline=EntityReference(id=pipeline_entity.id.root, type="pipeline"),
-                source=LineageSource.PipelineLineage,
-            )
-
-            dataset_entity = self.get_dataset_entity(pipeline_details=pipeline_details)
-            dataset_entities = None
-            topic_prefix = ""
-
-            # if we have a related database we have to search and relate child tables later
-            if isinstance(dataset_entity, Database):
-                dataset_entities = list(self.metadata.list_all_entities(
-                    entity=Table,
-                    params={"database": dataset_entity.fullyQualifiedName.root}
-                ))
-
-                dataset_entity = None
-
-                conn_config = self.client.get_connector_config(connector=pipeline_details.name)
-                topic_prefix = conn_config['topic.prefix']
-
-            for topic in pipeline_details.topics or []:
-                topic_fqn = fqn.build(
-                    metadata=self.metadata,
-                    entity_type=Topic,
-                    service_name=self.service_connection.messagingServiceName,
-                    topic_name=str(topic.name),
-                )
-
-                topic_entity = self.metadata.get_by_name(entity=Topic, fqn=topic_fqn)
-
-                if topic_entity is None:
-                    continue
-
-                if dataset_entities:
-                    topic_without_prefix = topic.name.removeprefix(topic_prefix)
-                    dataset_entity = next(entity for entity in dataset_entities
-                                          if entity.fullyQualifiedName.root.endswith(topic_without_prefix))
-
-                if dataset_entity is None:
-                    continue
-
-                if pipeline_details.conn_type.lower() == "sink":
-                    from_entity, to_entity = topic_entity, dataset_entity
-                else:
-                    from_entity, to_entity = dataset_entity, topic_entity
-
-                yield Either(
-                    right=AddLineageRequest(
-                        edge=EntitiesEdge(
-                            fromEntity=EntityReference(
-                                id=from_entity.id,
-                                type=ENTITY_REFERENCE_TYPE_MAP[
-                                    type(from_entity).__name__
-                                ],
-                            ),
-                            toEntity=EntityReference(
-                                id=to_entity.id,
-                                type=ENTITY_REFERENCE_TYPE_MAP[
-                                    type(to_entity).__name__
-                                ],
-                            ),
-                            lineageDetails=lineage_details,
-                        )
+        for expected_topic in self._database_qualified_topic_names(
+            dataset_details, pipeline_details, database_server_name
+        ):
+            for topic_name, topic_entity in topic_entities_map.items():
+                if str(topic_name) == expected_topic:
+                    logger.info(
+                        f"Matched CDC dataset table '{dataset_details.table}' to database qualified topic '{topic_name}'"
                     )
-                )
-        except Exception as exc:
-            yield Either(
-                left=StackTraceError(
-                    name=pipeline_details.name,
-                    error=f"Wild error ingesting pipeline lineage {pipeline_details} - {exc}",
-                    stackTrace=traceback.format_exc(),
-                )
+                    return topic_entity
+        return None
+
+    @staticmethod
+    def _database_names(pipeline_details: KafkaConnectPipelineDetails) -> list[str]:
+        """Databases of a Debezium SQL Server connector (``database.names``), empty for any other connector"""
+        config = pipeline_details.config or {}
+        return [db.strip() for db in (config.get("database.names") or "").split(",") if db.strip()]
+
+    @classmethod
+    def _database_qualified_topic_names(
+        cls,
+        dataset_details: KafkaConnectDatasetDetails,
+        pipeline_details: KafkaConnectPipelineDetails,
+        database_server_name: Optional[str],
+    ) -> list[str]:
+        """Expected topic names ``{topic.prefix}.{database}.{schema}.{table}`` for every database in ``database.names``"""
+        databases = cls._database_names(pipeline_details)
+        if not (database_server_name and dataset_details.table and dataset_details.schema and databases):
+            return []
+        return [
+            apply_topic_routing_transforms(
+                f"{database_server_name}.{database}.{dataset_details.schema}.{dataset_details.table}",
+                pipeline_details.config or {},
             )
-
-        return None
-
-    def get_dataset_entity(
-            self, pipeline_details: KafkaConnectPipelineDetails
-    ) -> Optional[T]:
-        """
-        Get lineage dataset entity
-        """
-        try:
-            # Check if the kafka connect source handles multiple tables
-            dataset_details = KafkaConnectDatasetDetailsExt.from_parent(self.client.get_connector_dataset_info(
-                connector=pipeline_details.name
-            ))
-
-            if dataset_details:
-                if (
-                        (issubclass(dataset_details.dataset_type, Table) or issubclass(dataset_details.dataset_type,
-                                                                                       Database))
-                        and self.source_config.lineageInformation.dbServiceNames
-                ):
-                    for dbservicename in (
-                            self.source_config.lineageInformation.dbServiceNames or []
-                    ):
-                        if issubclass(dataset_details.dataset_type, Table):
-                            dataset_entity_fqn = fqn.build(
-                                metadata=self.metadata,
-                                entity_type=dataset_details.dataset_type,
-                                table_name=dataset_details.table,
-                                database_name=dataset_details.database,
-                                service_name=dbservicename,
-                            )
-                        else:
-                            dataset_entity_fqn = fqn.build(
-                                metadata=self.metadata,
-                                entity_type=dataset_details.dataset_type,
-                                database_name=dataset_details.database,
-                                service_name=dbservicename,
-                            )
-
-                        dataset_entity = self.metadata.get_by_name(
-                            entity=dataset_details.dataset_type,
-                            fqn=dataset_entity_fqn,
-                        )
-
-                        if dataset_entity:
-                            return dataset_entity
-
-                if (
-                        issubclass(dataset_details.dataset_type, Container)
-                        and self.source_config.lineageInformation.storageServiceNames
-                ):
-                    for storageservicename in (
-                            self.source_config.lineageInformation.storageServiceNames or []
-                    ):
-                        dataset_entity = self.metadata.get_by_name(
-                            entity=dataset_details.dataset_type,
-                            fqn=fqn.build(
-                                metadata=self.metadata,
-                                entity_type=dataset_details.dataset_type,
-                                container_name=dataset_details.container_name,
-                                service_name=storageservicename,
-                            ),
-                        )
-
-                        if dataset_entity:
-                            return dataset_entity
-
-
-        except Exception as exc:
-            logger.debug(traceback.format_exc())
-            logger.warning(f"Unable to get dataset entity {exc}")
-
-        return None
+            for database in databases
+        ]
