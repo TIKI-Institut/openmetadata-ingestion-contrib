@@ -31,8 +31,9 @@ For a whole example see [Dockerfile](./Dockerfile)
 The package structure needs to be identical except for the last connector name. `service_spec.py` files should point the new customized implementation.
 It also provides some example connectors.
 
-- `local-openmetadata-stack` contains a Docker Compose file to deploy a Open Metadata instance locally. It should be 
-started using the `Makefile` in the root directory.
+- `local-openmetadata-stack` contains a Docker Compose file to deploy a Open Metadata instance locally (PostgreSQL +
+OpenSearch). It is derived from the upstream `docker-compose-postgres.yml` release
+asset of the targeted OpenMetadata version. It should be started using the `Makefile` in the root directory.
 
 ## Configuration
 
@@ -56,11 +57,33 @@ The modules names are derived from the directory in which the `service_spec.py` 
     ```shell
     pip install -e .
     ```
-2. Start local Docker containers with 
+2. (Optional) To reach endpoints signed by a corporate CA, place the CA certificates (`*.crt`) in
+   `local-openmetadata-stack/ca-certs/`. They are added to the CA bundle of the ingestion image.
+   When building the [Dockerfile](./Dockerfile) without Docker Compose, pass the folder as build context:
+   `docker build --build-context ca-certs=./local-openmetadata-stack/ca-certs ...`
+3. Start local Docker containers with 
    ```shell
    make local-openmetadata-stack
    ```
-3. Set up a new service and ingestion in the Open Metadata dashboard at http://localhost:8585 to test custom connectors. 
+4. Set up a new service and ingestion in the Open Metadata dashboard at http://localhost:8585 to test custom connectors. 
 Refer to the [documentation for the various connectors](https://docs.open-metadata.org/latest/connectors) for a step-by-step guide how to set them up.
+
+### Connecting to services outside the local stack
+
+Connectors run inside the ingestion container, so `localhost` does not point to your machine. Use `host.docker.internal`
+instead, e.g. to reach a service in a Kubernetes cluster through a port-forward:
+
+```shell
+kubectl port-forward svc/my-kafka-connect 8083:8083
+```
+
+and set the host of the service in Open Metadata to `http://host.docker.internal:8083`. With Docker Engine on Linux
+(without Docker Desktop) the port-forward also has to listen on the Docker bridge, e.g. by adding `--address 0.0.0.0`,
+which exposes the port to your network.
+
+Port-forwards do not work for Kafka brokers, because clients reconnect to the advertised broker addresses. Use an external
+listener, or the local broker (`make local-kafka`, reachable as `kafka:9092` within the stack).
+
+### Updating the ingestion container
 
 Run ```make update-ingestion-container``` to restart the local Open Metadata stack with a rebuild of the ingestion container.

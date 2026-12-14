@@ -1,0 +1,4 @@
+# Connectors patched in the ingestion image of the local stack
+patch-service-specs:
+  "kafkaconnect_debezium": kafkaconnect
+  "openlineage_ext": openlineage

@@ -1,4 +1,4 @@
-export OPENMETADATA_INGESTION_IMAGE_VERSION := 1.9.7
+export OPENMETADATA_INGESTION_IMAGE_VERSION := 2.1.1
 
 .DEFAULT_GOAL := help
 
@@ -21,6 +21,10 @@ endif
 .PHONY: local-openmetadata-stack
 local-openmetadata-stack:  ## first shutdown any existing and then starts a local openmetadata stack for testing
 	docker compose -f ./local-openmetadata-stack/docker-compose.yml down && docker compose -f ./local-openmetadata-stack/docker-compose.yml up -d
+
+.PHONY: local-kafka
+local-kafka:  ## starts a local Kafka broker (kafka:9092 within the stack network)
+	docker compose -f ./local-openmetadata-stack/docker-compose.yml --profile kafka up -d kafka
 
 .PHONY: update-ingestion-container
 update-ingestion-container: ## shutdown any existing services and start the local Open Metadata stack with a fresh build of the ingestion service

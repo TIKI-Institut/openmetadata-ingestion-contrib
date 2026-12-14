@@ -32,3 +32,10 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+
+# CA certificates
+local-openmetadata-stack/ca-certs/*
+!local-openmetadata-stack/ca-certs/.gitkeep
+
+# Private files for the local stack
+local-openmetadata-stack/private/
